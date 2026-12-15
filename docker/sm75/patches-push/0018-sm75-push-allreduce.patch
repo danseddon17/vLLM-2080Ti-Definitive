@@ -1,0 +1,1255 @@
+# 0018-sm75-push-allreduce.patch — Push (LL16p) topology-aware custom all-reduce
+#
+# Port of the validated push LL16p all-reduce (vLLM-2080Ti-Definitive 0.2.x,
+# commits 93c9013e37..eb6a57dd53) onto upstream vLLM v0.34.0 (62d4bc3c7e) as
+# shipped by the v0.3.5-post7 fork (patch-overlay on vllm/vllm-openai:v0.34.0).
+#
+# WHAT: a 2+2-island (NVLink pair + same-socket PCIe pair) TP4 all-reduce with
+# NCCL-LL-style fused data+flag 16B posted writes ("push"). Zero system fences,
+# zero remote reads/atomics; cross-socket SYS diagonals are never touched.
+# Selected with VLLM_CUSTOM_ALLREDUCE_ALGO=push (hier = reference two-stage
+# kernel). fp16/bf16, CUDA-graph-replay-safe (device-side generation counters,
+# parity slots), bounded-escape fault detection (push_status op).
+#
+# APPLY:
+#  - vllm/* hunks: apply to the fork image's INSTALLED site-packages AFTER all
+#    fork patches/overlays (patch --directory=$site --strip=1 --fuzz=0), i.e.
+#    the same target as docker/sm75/patches/0001-0017. Re-targeted to v0.34's
+#    CustomAllreduce/CudaCommunicator structure (all_reduce_utils split,
+#    register_graph_buffers kwarg, DFlash _run_model refactor).
+#  - csrc/* hunks: apply to an upstream vLLM v0.34.0 source checkout, then
+#    REBUILD the _C_stable_libtorch extension (the fork image ships it
+#    precompiled; Python-only patching cannot carry kernel changes):
+#      TORCH_CUDA_ARCH_LIST=7.5 cmake -G Ninja -S . -B build \
+#        -DVLLM_PYTHON_EXECUTABLE=$(which python3) -DCMAKE_BUILD_TYPE=Release
+#      ninja -C build -j4 _C_stable_libtorch
+#    and replace site-packages/vllm/_C_stable_libtorch.abi3.so with the result.
+#
+# Attribution: upstream vLLM (Apache-2.0, Copyright contributors to the vLLM
+# project); fork overlay github.com/weicj/vLLM-2080Ti-Definitive (Apache-2.0
+# AND MIT); push/hier kernels and hooks by the ai-server validation effort
+# (this patch), same license terms as upstream vLLM.
+diff --git a/csrc/custom_all_reduce.cu b/csrc/custom_all_reduce.cu
+index 07fca99..3d524a9 100644
+--- a/csrc/custom_all_reduce.cu
++++ b/csrc/custom_all_reduce.cu
+@@ -1,5 +1,8 @@
+ #include "torch_utils.h"
+ 
++#include <cstdlib>
++#include <cstring>
++
+ #include <torch/csrc/stable/macros.h>
+ #include <torch/csrc/stable/accelerator.h>
+ #include <torch/csrc/stable/tensor.h>
+@@ -81,12 +84,36 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
+   STD_TORCH_CHECK(_is_weak_contiguous(inp));
+   auto input_size = inp.numel() * inp.element_size();
+   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
+-  if (reg_buffer) {
+-    STD_TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
+-    STD_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size,
+-                                   cudaMemcpyDeviceToDevice, stream));
+-  } else {
++  // Push (LL16p) reads the input tensor IN PLACE: the kernel only reads our own
++  // input locally and pushes posted writes into peers' registered meta inboxes —
++  // peers NEVER read our input, so no dedicated IPC copy-in buffer is required.
++  // Skipping the 80KB D2D copy-in removes one graph node per AR (N2 optimisation).
++  // Output is already written directly to `out`. Local in-place reads follow the
++  // standard CUDA-graph static-buffer contract (same as the output tensor).
++  const char* algo_env = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
++  const bool is_push = algo_env != nullptr && std::strcmp(algo_env, "push") == 0;
++  if (is_push) {
+     reg_buffer = inp.mutable_data_ptr();
++  } else {
++    // Hierarchical kernel: ALWAYS use the dedicated permanent registered
++    // input buffer, even on the graph-captured path (_reg_buffer == 0). The
++    // copy-in below is then recorded INTO the graph (source = captured local
++    // input address, dest = permanent buffer), so replay needs no IPC
++    // registration of vLLM-managed tensors and peers never read memory the
++    // caching allocator could free/remap. Local reads/writes of vLLM tensors
++    // follow the standard CUDA-graph static-buffer contract.
++    if (fa->hier_enabled() && reg_buffer == nullptr) {
++      STD_TORCH_CHECK(fa->hier_input_ptr() != nullptr);
++      reg_buffer = fa->hier_input_ptr();
++      reg_buffer_sz_bytes = fa->hier_input_size();
++    }
++    if (reg_buffer) {
++      STD_TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
++      STD_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size,
++                                     cudaMemcpyDeviceToDevice, stream));
++    } else {
++      reg_buffer = inp.mutable_data_ptr();
++    }
+   }
+   switch (out.scalar_type()) {
+     case torch::headeronly::ScalarType::Float: {
+@@ -101,14 +128,12 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
+                           out.numel());
+       break;
+     }
+-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+     case torch::headeronly::ScalarType::BFloat16: {
+       fa->allreduce<nv_bfloat16>(
+           stream, reinterpret_cast<nv_bfloat16*>(reg_buffer),
+           reinterpret_cast<nv_bfloat16*>(out.mutable_data_ptr()), out.numel());
+       break;
+     }
+-#endif
+     default:
+       throw std::runtime_error(
+           "custom allreduce only supports float32, float16 and bfloat16");
+@@ -131,6 +156,23 @@ void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
+   fa->register_buffer(ipc_ptrs);
+ }
+ 
++// Register the verified 2+2 island topology for the hierarchical kernel:
++// p1 = NVLink partner (stage 1), p2 = same-socket PCIe partner (stage 2).
++// tmp_stride_bytes is the per-parity-slot size of the Signal tmp region.
++void set_hier_topology(fptr_t _fa, int64_t p1, int64_t p2,
++                       int64_t tmp_stride_bytes) {
++  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
++  fa->set_hier_topology(static_cast<int>(p1), static_cast<int>(p2),
++                        static_cast<int>(tmp_stride_bytes));
++}
++
++// Push (LL16p) fault diagnostics: returns {abort_word, escape_count}. A
++// non-zero abort means a bounded escape fired (downstream data may be stale).
++std::vector<int64_t> push_status(fptr_t _fa) {
++  auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
++  return fa->push_status();
++}
++
+ // Use vector<int64_t> to represent byte data for python binding compatibility.
+ std::tuple<std::vector<int64_t>, std::vector<int64_t>>
+ get_graph_buffer_ipc_meta(fptr_t _fa) {
+diff --git a/csrc/custom_all_reduce.cuh b/csrc/custom_all_reduce.cuh
+index 1a4d12e..af98322 100644
+--- a/csrc/custom_all_reduce.cuh
++++ b/csrc/custom_all_reduce.cuh
+@@ -76,6 +76,444 @@ __global__ void __launch_bounds__(512, 1)
+   }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Hierarchical TP4 all-reduce (topology-aware, hang-safe, CUDA-graph-safe).
++//
++// For a 2+2 island topology (two NVLink pairs bridged by same-socket PCIe,
++// with cross-socket SYS diagonals that are UNSAFE for P2P reduction traffic):
++//   stage 1: reduce with the NVLink partner (p1) into a generation-parity
++//            slot (kHierSlots deep) of OWN Signal tmp buffer;
++//   stage 2: reduce with the same-socket PCIe partner (p2) by reading its
++//            stage-1 partial, write the final result locally.
++// No payload or flag traffic ever crosses the SYS diagonal (rank ^ 3 under
++// the contiguous-island relabeling). Partners are verified host-side via NVML
++// and passed in as kernel arguments (fixed at graph capture time).
++//
++// Protocol (proven in ~/gpu-validation-202612/hierar_fused.cu):
++//  - per-CTA contiguous stripe: block b syncs only with peer block b, so no
++//    grid-wide barrier is needed;
++//  - PLAIN st.release.sys push to the PEER's reader-local flag, ld.acquire.sys
++//    poll of OWN flag locally (remote atomics hung this board);
++//  - all-thread __threadfence_system BEFORE __syncthreads (canonical order);
++//  - monotonic per-block generation counter (self_sg->_flag[b], device
++//    memory, ATOMICALLY incremented once per launch/replay at kernel start)
++//    + kHierSlots-deep generation-parity tmp => CUDA-graph-replay-safe,
++//    rank-skew safe, and safe for overlapping async launches (each op gets
++//    a unique gen; an 8-gen lap is blocked by the flag waits + stream
++//    ordering);
++//  - bounded escape (~0.3 s) on every spin so a deadlock self-terminates
++//    instead of hanging the GPU channel.
++//
++// Flag slot usage (Signal.start/end are [block][peer_rank]; each slot has
++// exactly one writer peer because p1/p2 pairings are symmetric involutions):
++//   start[b][p1] <- p1's input-ready push   (sync before stage 1)
++//   end[b][p2]   <- p2's stage-1-done push  (sync before stage 2)
++//   start[b][p2] <- p2's final-done push    (sync before exit; protects
++//                                            input/tmp reuse across replays)
++// fp32 accumulation with commutative fixed pair grouping => bitwise-identical
++// results on every rank.
++
++// Diagnostic: record a bounded-escape event (a flag wait timed out). Uses
++// Signal fields the hier protocol never touches (_flag[8..15], start[8..15]).
++// A non-zero value here means a peer flag did not arrive within ~0.3 s and the
++// kernel proceeded WITHOUT the synchronization guarantee => downstream data may
++// be stale. This converts a silent desync into an observable counter.
++DINLINE void hier_note_escape(Signal* self_sg, int b, int site) {
++  atomicAdd(&self_sg->_flag[8 + b], 1u);
++  atomicAdd(&self_sg->start[8 + b][site], 1u);
++}
++
++constexpr long kHierEscapeIters = 2000000L;  // ~0.3 s bounded escape
++constexpr int kHierSlots = 8;  // generation-parity tmp slots (gen % kHierSlots)
++
++template <typename T, int ngpus>
++__global__ void __launch_bounds__(512, 1)
++    cross_device_reduce_hier(RankData* _dp, RankSignals sg, Signal* self_sg,
++                             T* __restrict__ result, int rank, int size,
++                             int p1, int p2, int tmp_stride) {
++  using P = typename packed_t<T>::P;
++  using A = typename packed_t<T>::A;
++  auto dp = *_dp;
++  const int b = blockIdx.x;
++  // Atomic per-block generation increment: overlapping launches on
++  // concurrent streams must never observe the same gen (a non-atomic read
++  // at start + write at end raced under async serving => parity-slot
++  // collision + flag desync). Thread 0 increments once per launch/replay
++  // and broadcasts via shared memory so every thread shares gen/parity.
++  // TP workers issue AR ops in lockstep, so the k-th op gets gen=k on all
++  // ranks => cross-rank generation consistency is preserved.
++  __shared__ uint32_t s_gen;
++  if (threadIdx.x == 0) {
++    s_gen = atomicAdd(&self_sg->_flag[b], 1u) + 1u;
++  }
++  __syncthreads();
++  const uint32_t gen = s_gen;
++  const int parity = gen % kHierSlots;
++  // contiguous per-CTA stripe (in packed units); block b covers the same
++  // elements on every rank.
++  int stripe = (size + gridDim.x - 1) / gridDim.x;
++  int start = b * stripe;
++  int end = min(size, start + stripe);
++
++  // Diagnostic bounds guard (non-fatal): the host guarantees size < max_size and
++  // tmp_stride == max_size/16 packed units, so end <= size <= tmp_stride and the
++  // deepest slot byte offset (parity*tmp_stride + end)*16 <= 8*max_size. If any
++  // of these invariants is ever violated, record it in _flag[16+b] (unused field)
++  // instead of corrupting memory silently. A zero marker across a run EXCLUDES
++  // an out-of-bounds tmp/input access by this kernel.
++  if (threadIdx.x == 0) {
++    if (end > tmp_stride || size > tmp_stride ||
++        (long)(parity + 1) * tmp_stride > (long)kHierSlots * tmp_stride) {
++      atomicAdd(&self_sg->_flag[16 + b], 1u);
++    }
++  }
++
++  // sync 0: all ranks' inputs are published (pair p1 only; p2's input is
++  // transitively covered by the stage-1 barrier below, since p2's partial
++  // includes its NVLink partner's input).
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    st_flag_volatile(&sg.signals[p1]->start[b][rank], gen);
++    long s = 0;
++    while (ld_flag_volatile(&self_sg->start[b][p1]) < gen) {
++      if (++s > kHierEscapeIters) { hier_note_escape(self_sg, b, 0); break; }
++      __nanosleep(50);
++    }
++  }
++  __syncthreads();
++
++  // stage 1: NVLink pair reduce into OWN parity tmp slot.
++  const P* in_r = (const P*)dp.ptrs[rank];
++  const P* in_p1 = (const P*)dp.ptrs[p1];
++  P* tmp_r = get_tmp_buf<P>(self_sg) + parity * tmp_stride;
++  for (int idx = start + threadIdx.x; idx < end; idx += blockDim.x) {
++    A acc = upcast(in_r[idx]);
++    packed_assign_add(acc, upcast(in_p1[idx]));
++    tmp_r[idx] = downcast<P>(acc);
++  }
++  __threadfence_system();
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    st_flag_volatile(&sg.signals[p2]->end[b][rank], gen);
++    // Also publish stage-1 done to the NVLink partner p1: p1 is the only
++    // peer that reads OUR INPUT buffer (stage 1). Its stage-1-done flag is
++    // what makes input-buffer reuse safe for the NEXT op's copy-in (the
++    // exit barrier below waits on it). end[b][p1] has exactly one writer
++    // (p1): p1's own p2 is the diagonal rank, never us. No SYS traffic.
++    st_flag_volatile(&sg.signals[p1]->end[b][rank], gen);
++    long s = 0;
++    while (ld_flag_volatile(&self_sg->end[b][p2]) < gen) {
++      if (++s > kHierEscapeIters) { hier_note_escape(self_sg, b, 1); break; }
++      __nanosleep(50);
++    }
++  }
++  __syncthreads();
++
++  // stage 2: same-socket PCIe pair reduce; read p2's partial, write locally.
++  // PCIe peer partial: read VOLATILE (bypass reader L2) so concurrent P2P reads
++  // see the peer freshly-written data, not a stale cached line (flag is volatile
++  // but a cached data load raced it -> wrong partial under sustained load).
++  const volatile P* tmp_p2 = get_tmp_buf<P>(sg.signals[p2]) + parity * tmp_stride;
++  P* out_r = (P*)result;
++  for (int idx = start + threadIdx.x; idx < end; idx += blockDim.x) {
++    A acc = upcast(tmp_r[idx]);
++    uint4 raw;
++    asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
++                 : "=r"(raw.x), "=r"(raw.y), "=r"(raw.z), "=r"(raw.w)
++                 : "l"(&tmp_p2[idx]) : "memory");
++    P p2v = *reinterpret_cast<P*>(&raw);
++    packed_assign_add(acc, upcast(p2v));
++    out_r[idx] = downcast<P>(acc);
++  }
++  __threadfence_system();
++  __syncthreads();
++  if (threadIdx.x == 0) {
++    st_flag_volatile(&sg.signals[p2]->start[b][rank], gen);
++    long s = 0;
++    while (ld_flag_volatile(&self_sg->start[b][p2]) < gen) {
++      if (++s > kHierEscapeIters) { hier_note_escape(self_sg, b, 2); break; }
++      __nanosleep(50);
++    }
++    // Full pair exit barrier: p2's final-done (above) proves p2 finished
++    // reading OUR TMP slot; p1's stage-1-done proves p1 finished reading
++    // OUR INPUT buffer. Without this second wait the next op's copy-in
++    // into the dedicated input buffer can overwrite data p1 is still
++    // reading under rank skew (upstream custom AR has a full
++    // barrier_at_end; the original hier exit synced only with p2).
++    s = 0;
++    while (ld_flag_volatile(&self_sg->end[b][p1]) < gen) {
++      if (++s > kHierEscapeIters) { hier_note_escape(self_sg, b, 3); break; }
++      __nanosleep(50);
++    }
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Push-based payload-halving hierarchical TP4 all-reduce (LL16p protocol).
++// Ported from ~/gpu-validation-202612/push-kernel/push_bench.cu push_ar_ll16p
++// (12.45 us @80KB graph-single fp16 = 1.82x NCCL P2P, 2.3x SHM). NEW algo
++// selected via VLLM_CUSTOM_ALLREDUCE_ALGO=push (hier remains for reference).
++//
++// NCCL LL-style data+flag FUSION: each volatile 16B word = 3 u32 data (6
++// fp16/bf16 elems) + 1 u32 generation tag. The receiver polls the flag half of
++// its OWN LOCAL inbox word. ZERO __threadfence_system (each costs 4-8 us on
++// TU102), zero separate flags, zero remote reads / remote atomics. Pipelined:
++// the stage-2 push is issued inside the stage-1 poll loop and the stage-3 push
++// inside the stage-2 poll loop, so PCIe traffic overlaps the NVLink tail/head.
++//
++// Topology identical to hier: p1 = NVLink {0<->3, 1<->2}, p2 = same-socket PCIe
++// {0<->1, 2<->3}; the cross-socket SYS diagonals are NEVER touched. ALL remote
++// traffic is posted writes into IPC-registered meta-buffer inbox regions (never
++// vLLM caching-allocator memory). The output tensor is written ONLY locally.
++//
++// Algorithm (n elems, H=n/2, U=H/2 u32 per half; ranks 0,1 own halfA, 2,3 halfB):
++//   stage 1: NVLink push own input complement half -> p1 inbox1; poll own
++//            inbox1 + reduce -> s1 (local parity staging).
++//   stage 2: PCIe push s1 -> p2 inbox2; poll own inbox2 + reduce -> output own
++//            half (both same-socket peers now hold the fully-reduced half).
++//   stage 3: NVLink push output own half -> p1 inbox3; poll own inbox3 + unpack
++//            -> output complement half.
++//
++// Staging lives in the Signal tmp region (the same 8*max_size allocation hier
++// uses), layout computed host-side in set_hier_topology (PushLayout):
++//   s1     : 2 parity slots x max_size/2 bytes
++//   inbox1 : 2 parity slots x Wmax*16 bytes   (Wmax = ceil((max_size/8)/3))
++//   inbox2 : 2 parity slots x Wmax*16 bytes
++//   inbox3 : 2 parity slots x Wmax*16 bytes
++//   abort  : int global-abort word + int escape counter (16B apart)
++// Total ~5*max_size <= 8*max_size. Generation: per-block atomicAdd on
++// self_sg->_flag[b] (device memory => fresh gens on every graph replay without
++// host param updates), parity = gen&1. Cross-rank skew is bounded to <=1 gen
++// (the stage-3 handshake + same-stream ordering), so 2 parity slots are
++// race-free. Every word poll has a ~0.3 s bounded escape: on timeout it sets
++// the global abort word + escape counter and exits the block cleanly (later
++// launches no-op), converting a deadlock into an observable fault, never a hang.
++//
++// bf16 on SM75 has no native packed add: push_hadd2_u32<bf16> upcasts to fp32,
++// adds, rounds-to-nearest-even (same fp32-accumulation semantics as hier).
++// Fixed commutative pair grouping => bitwise-identical results on every rank.
++
++constexpr long kPushEscapeIters = 2000000L;  // ~0.3 s bounded escape
++
++struct PushLayout {
++  int s1_stride;     // bytes per parity slot of s1
++  int inbox_stride;  // bytes per parity slot of each inbox
++  int inbox1_off;    // byte offsets from the tmp base (get_tmp_buf<char>)
++  int inbox2_off;
++  int inbox3_off;
++  int abort_off;     // int abort word; escape counter at abort_off + 16
++};
++
++DINLINE void push_st_vol_v4(uint4* p, uint4 v) {
++  asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(p),
++               "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w)
++               : "memory");
++}
++DINLINE uint4 push_ld_vol_v4(uint4* p) {
++  uint4 v;
++  asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];"
++               : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
++               : "l"(p)
++               : "memory");
++  return v;
++}
++
++template <typename T>
++DINLINE unsigned int push_hadd2_u32(unsigned int a, unsigned int b) {
++  static_assert(sizeof(T) == 2, "push allreduce supports 16-bit dtypes only");
++  return 0;
++}
++template <>
++DINLINE unsigned int push_hadd2_u32<half>(unsigned int a, unsigned int b) {
++  __half2 ha = *reinterpret_cast<__half2*>(&a);
++  __half2 hb = *reinterpret_cast<__half2*>(&b);
++  __half2 r = __hadd2(ha, hb);
++  return *reinterpret_cast<unsigned int*>(&r);
++}
++template <>
++DINLINE unsigned int push_hadd2_u32<nv_bfloat16>(unsigned int a,
++                                                 unsigned int b) {
++  __nv_bfloat162 ha = *reinterpret_cast<__nv_bfloat162*>(&a);
++  __nv_bfloat162 hb = *reinterpret_cast<__nv_bfloat162*>(&b);
++  float2 fa = __bfloat1622float2(ha);
++  float2 fb = __bfloat1622float2(hb);
++  fa.x += fb.x;
++  fa.y += fb.y;
++  __nv_bfloat162 r = __float22bfloat162_rn(fa);
++  return *reinterpret_cast<unsigned int*>(&r);
++}
++
++// Bounded poll of the flag half of an OWN-LOCAL 16B inbox word. On escape, set
++// the global abort word + bump the escape counter, then return false.
++DINLINE bool push_wait_word16(uint4* w, unsigned int gen, uint4* out,
++                              int* abort, int* esc) {
++  long s = 0;
++  for (;;) {
++    uint4 v = push_ld_vol_v4(w);
++    if (v.w == gen) {
++      *out = v;
++      return true;
++    }
++    if (++s > kPushEscapeIters) {
++      atomicExch(abort, 1);
++      atomicAdd(esc, 1);
++      return false;
++    }
++    if (s > 2000) __nanosleep(50);
++  }
++}
++
++template <typename T>
++__global__ void __launch_bounds__(256, 1)
++    cross_device_reduce_push(const T* __restrict__ input, RankSignals sg,
++                             Signal* self_sg, T* __restrict__ result, int rank,
++                             int n, int p1, int p2, PushLayout L) {
++  const int b = blockIdx.x, tid = threadIdx.x;
++  const int H = n / 2, U = H / 2;  // u32 (2 elems) per half
++  const int W = (U + 2) / 3;       // 16B words per half (3 u32 data + 1 flag)
++  const int offu = (rank < 2) ? 0 : U;
++  __shared__ unsigned int s_gen;
++  __shared__ int s_ok;
++  char* tmp_r = get_tmp_buf<char>(self_sg);
++  int* abort = reinterpret_cast<int*>(tmp_r + L.abort_off);
++  int* esc = reinterpret_cast<int*>(tmp_r + L.abort_off + 16);
++  if (tid == 0)
++    s_ok = (ld_flag_volatile(reinterpret_cast<FlagType*>(abort)) == 0) ? 1 : 0;
++  __syncthreads();
++  if (!s_ok) return;
++  if (tid == 0) s_gen = atomicAdd(&self_sg->_flag[b], 1u) + 1u;
++  __syncthreads();
++  const unsigned int gen = s_gen, par = gen & 1u;
++  const int stripe = (W + gridDim.x - 1) / gridDim.x;
++  const int v0 = b * stripe, v1 = min(W, v0 + stripe);
++  // Push reads the caller's input tensor IN PLACE (local read only — peers never
++  // read our input; all remote traffic is posted writes into registered meta
++  // inboxes). No dedicated copy-in buffer is needed (N2 optimisation).
++  const unsigned int* in_r = reinterpret_cast<const unsigned int*>(input);
++  unsigned int* out_r = reinterpret_cast<unsigned int*>(result);
++  char* tmp_p1 = get_tmp_buf<char>(sg.signals[p1]);
++  char* tmp_p2 = get_tmp_buf<char>(sg.signals[p2]);
++  uint4* i1_r =
++      reinterpret_cast<uint4*>(tmp_r + L.inbox1_off + par * L.inbox_stride);
++  uint4* i2_r =
++      reinterpret_cast<uint4*>(tmp_r + L.inbox2_off + par * L.inbox_stride);
++  uint4* i3_r =
++      reinterpret_cast<uint4*>(tmp_r + L.inbox3_off + par * L.inbox_stride);
++  uint4* dst1 =
++      reinterpret_cast<uint4*>(tmp_p1 + L.inbox1_off + par * L.inbox_stride);
++  uint4* dst2 =
++      reinterpret_cast<uint4*>(tmp_p2 + L.inbox2_off + par * L.inbox_stride);
++  uint4* dst3 =
++      reinterpret_cast<uint4*>(tmp_p1 + L.inbox3_off + par * L.inbox_stride);
++
++  // ---- FAST PATH: one 16B word per thread (stripe <= blockDim.x) ----
++  // The reduced stage-1 partial lives in REGISTERS across poll1->poll2; the s1
++  // staging buffer is never touched (saves a 40KB global store+load round-trip
++  // per rank @80KB). This is the DFlash2 80KB shape (n=40960, W=3414) at 16x256.
++  if (stripe <= (int)blockDim.x) {
++    const int v = v0 + tid;
++    if (v < v1) {
++      const int u = 3 * v, cnt = min(3, U - u);
++      uint4 w;
++      w.x = in_r[(U - offu) + u];
++      w.y = (cnt > 1) ? in_r[(U - offu) + u + 1] : 0u;
++      w.z = (cnt > 2) ? in_r[(U - offu) + u + 2] : 0u;
++      w.w = gen;
++      push_st_vol_v4(&dst1[v], w);
++      uint4 d1;
++      if (!push_wait_word16(&i1_r[v], gen, &d1, abort, esc)) return;
++      unsigned int a = push_hadd2_u32<T>(in_r[offu + u], d1.x);
++      unsigned int bb =
++          (cnt > 1) ? push_hadd2_u32<T>(in_r[offu + u + 1], d1.y) : 0u;
++      unsigned int c =
++          (cnt > 2) ? push_hadd2_u32<T>(in_r[offu + u + 2], d1.z) : 0u;
++      uint4 w2;
++      w2.x = a;
++      w2.y = bb;
++      w2.z = c;
++      w2.w = gen;
++      push_st_vol_v4(&dst2[v], w2);
++      uint4 d2;
++      if (!push_wait_word16(&i2_r[v], gen, &d2, abort, esc)) return;
++      a = push_hadd2_u32<T>(a, d2.x);
++      if (cnt > 1) bb = push_hadd2_u32<T>(bb, d2.y);
++      if (cnt > 2) c = push_hadd2_u32<T>(c, d2.z);
++      out_r[offu + u] = a;
++      if (cnt > 1) out_r[offu + u + 1] = bb;
++      if (cnt > 2) out_r[offu + u + 2] = c;
++      uint4 w3;
++      w3.x = a;
++      w3.y = bb;
++      w3.z = c;
++      w3.w = gen;
++      push_st_vol_v4(&dst3[v], w3);
++      uint4 d3;
++      if (!push_wait_word16(&i3_r[v], gen, &d3, abort, esc)) return;
++      out_r[(U - offu) + u] = d3.x;
++      if (cnt > 1) out_r[(U - offu) + u + 1] = d3.y;
++      if (cnt > 2) out_r[(U - offu) + u + 2] = d3.z;
++    }
++    return;
++  }
++
++  // ---- FALLBACK: multi-word per thread, s1 staging (large payloads) ----
++  unsigned int* s1_r =
++      reinterpret_cast<unsigned int*>(tmp_r + par * L.s1_stride);
++  for (int v = v0 + tid; v < v1; v += blockDim.x) {
++    int u = 3 * v, cnt = min(3, U - u);
++    uint4 w;
++    w.x = in_r[(U - offu) + u];
++    w.y = (cnt > 1) ? in_r[(U - offu) + u + 1] : 0u;
++    w.z = (cnt > 2) ? in_r[(U - offu) + u + 2] : 0u;
++    w.w = gen;
++    push_st_vol_v4(&dst1[v], w);
++  }
++  for (int v = v0 + tid; v < v1; v += blockDim.x) {
++    uint4 d;
++    if (!push_wait_word16(&i1_r[v], gen, &d, abort, esc)) return;
++    int u = 3 * v, cnt = min(3, U - u);
++    unsigned int a = push_hadd2_u32<T>(in_r[offu + u], d.x);
++    unsigned int bb =
++        (cnt > 1) ? push_hadd2_u32<T>(in_r[offu + u + 1], d.y) : 0u;
++    unsigned int c =
++        (cnt > 2) ? push_hadd2_u32<T>(in_r[offu + u + 2], d.z) : 0u;
++    s1_r[u] = a;
++    if (cnt > 1) s1_r[u + 1] = bb;
++    if (cnt > 2) s1_r[u + 2] = c;
++    uint4 w;
++    w.x = a;
++    w.y = bb;
++    w.z = c;
++    w.w = gen;
++    push_st_vol_v4(&dst2[v], w);
++  }
++  for (int v = v0 + tid; v < v1; v += blockDim.x) {
++    uint4 d;
++    if (!push_wait_word16(&i2_r[v], gen, &d, abort, esc)) return;
++    int u = 3 * v, cnt = min(3, U - u);
++    unsigned int a = push_hadd2_u32<T>(s1_r[u], d.x);
++    unsigned int bb = (cnt > 1) ? push_hadd2_u32<T>(s1_r[u + 1], d.y) : 0u;
++    unsigned int c = (cnt > 2) ? push_hadd2_u32<T>(s1_r[u + 2], d.z) : 0u;
++    out_r[offu + u] = a;
++    if (cnt > 1) out_r[offu + u + 1] = bb;
++    if (cnt > 2) out_r[offu + u + 2] = c;
++    uint4 w;
++    w.x = a;
++    w.y = bb;
++    w.z = c;
++    w.w = gen;
++    push_st_vol_v4(&dst3[v], w);
++  }
++  for (int v = v0 + tid; v < v1; v += blockDim.x) {
++    uint4 d;
++    if (!push_wait_word16(&i3_r[v], gen, &d, abort, esc)) return;
++    int u = 3 * v, cnt = min(3, U - u);
++    out_r[(U - offu) + u] = d.x;
++    if (cnt > 1) out_r[(U - offu) + u + 1] = d.y;
++    if (cnt > 2) out_r[(U - offu) + u + 2] = d.z;
++  }
++}
++
+ using IPC_KEY = std::array<uint8_t, sizeof(cudaIpcMemHandle_t)>;
+ static_assert(sizeof(IPC_KEY) == sizeof(cudaIpcMemHandle_t));
+ static_assert(alignof(IPC_KEY) == alignof(cudaIpcMemHandle_t));
+@@ -88,6 +526,72 @@ class CustomAllreduce {
+   bool fully_connected_;
+ 
+   RankSignals sg_;
++  // Hierarchical TP4 topology, verified host-side via NVML (see Python
++  // wrapper): p1 = NVLink partner (stage 1), p2 = same-socket PCIe partner
++  // (stage 2). The remaining diagonal peer is cross-socket SYS and is never
++  // touched. hier_tmp_stride_ is the parity double-buffer stride of the
++  // Signal tmp region, in 16-byte packed units.
++  int hier_p1_ = -1;
++  int hier_p2_ = -1;
++  int hier_tmp_stride_ = 0;
++  bool hier_enabled_ = false;
++  // Push (LL16p) staging layout inside the Signal tmp region (see kernel doc).
++  PushLayout push_layout_{};
++  // Dedicated permanent input buffer for hier ops: registered ONCE at init
++  // (before any graph capture) and retained for the communicator lifetime.
++  // Every hier op (eager AND graph-captured) copies its input into this
++  // buffer on the ordered stream; the kernel reads ONLY these dedicated
++  // IPC buffers remotely — never remote vLLM-managed tensor allocations
++  // (which the caching allocator can free/remap while a peer still reads
++  // them => Xid 62/175 P2P timeout).
++  void* hier_input_ptr_ = nullptr;
++  RankData* hier_input_rd_ = nullptr;
++  int64_t hier_input_size_ = 0;
++
++  bool hier_enabled() const { return hier_enabled_; }
++  void* hier_input_ptr() const { return hier_input_ptr_; }
++  int64_t hier_input_size() const { return hier_input_size_; }
++
++  void set_hier_topology(int p1, int p2, int tmp_stride_bytes) {
++    if (world_size_ != 4)
++      throw std::runtime_error("hier topology requires world_size 4");
++    if (p1 < 0 || p1 >= world_size_ || p2 < 0 || p2 >= world_size_ ||
++        p1 == rank_ || p2 == rank_ || p1 == p2)
++      throw std::runtime_error("invalid hier partner ranks");
++    if (tmp_stride_bytes <= 0 || tmp_stride_bytes % 16 != 0)
++      throw std::runtime_error("invalid hier tmp stride");
++    hier_p1_ = p1;
++    hier_p2_ = p2;
++    hier_tmp_stride_ = tmp_stride_bytes / 16;
++    hier_input_size_ = tmp_stride_bytes;  // == max_size bytes
++    hier_enabled_ = true;
++    // Push (LL16p) staging layout. M = max_size bytes; at max payload n=M/2
++    // elems => Umax=M/8 u32 per half, Wmax=ceil(Umax/3) 16B words per parity.
++    // s1 uses 2 x M/2 bytes; each inbox 2 x Wmax*16 bytes; total ~5M <= 8M
++    // (the tmp region allocated for hier). All inbox offsets 16B-aligned.
++    int M = tmp_stride_bytes;
++    int Umax = M / 8;
++    int Wmax = (Umax + 2) / 3;
++    push_layout_.s1_stride = M / 2;
++    push_layout_.inbox_stride = Wmax * 16;
++    push_layout_.inbox1_off = M;
++    push_layout_.inbox2_off = M + 2 * Wmax * 16;
++    push_layout_.inbox3_off = M + 4 * Wmax * 16;
++    push_layout_.abort_off = M + 6 * Wmax * 16;
++  }
++
++  // Read the push global-abort word + escape counter (host-side, sync). A
++  // non-zero abort means a bounded escape fired: downstream data may be stale.
++  std::vector<int64_t> push_status() {
++    if (!hier_enabled_) return {0, 0};
++    char* tmp = reinterpret_cast<char*>(self_sg_ + 1);  // tmp base (host side)
++    int words[2] = {0, 0};
++    CUDACHECK(cudaMemcpy(&words[0], tmp + push_layout_.abort_off, 4,
++                         cudaMemcpyDeviceToHost));
++    CUDACHECK(cudaMemcpy(&words[1], tmp + push_layout_.abort_off + 16, 4,
++                         cudaMemcpyDeviceToHost));
++    return {words[0], words[1]};
++  }
+   // Stores a map from a pointer to its peer pointers from all ranks.
+   std::unordered_map<void*, RankData*> buffers_;
+   Signal* self_sg_;
+@@ -190,6 +694,10 @@ class CustomAllreduce {
+     CUDACHECK(
+         cudaMemcpy(d_data, &data, sizeof(RankData), cudaMemcpyHostToDevice));
+     buffers_[ptrs[rank_]] = d_data;
++    if (hier_enabled_ && hier_input_rd_ == nullptr) {
++      hier_input_ptr_ = ptrs[rank_];
++      hier_input_rd_ = d_data;
++    }
+   }
+ 
+   // Note: when registering graph buffers, we intentionally choose to not
+@@ -249,6 +757,58 @@ class CustomAllreduce {
+                                std::to_string(kMaxBlocks) + ". Got " +
+                                std::to_string(block_limit));
+ 
++    const char* env_algo = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
++    const char* env_hier = std::getenv("VLLM_HIER_ALL_REDUCE");
++    bool force_1stage = false;
++    bool force_2stage = false;
++    bool force_push = false;
++    bool force_hier =
++        (env_hier != nullptr && std::strcmp(env_hier, "1") == 0);
++    if (env_algo != nullptr) {
++      if (std::strcmp(env_algo, "1stage") == 0 ||
++          std::strcmp(env_algo, "oneshot") == 0) {
++        force_1stage = true;
++      } else if (std::strcmp(env_algo, "2stage") == 0 ||
++                 std::strcmp(env_algo, "twoshot") == 0) {
++        force_2stage = true;
++      } else if (std::strcmp(env_algo, "hier") == 0) {
++        force_hier = true;
++      } else if (std::strcmp(env_algo, "push") == 0) {
++        force_push = true;
++      } else {
++        throw std::runtime_error(
++            "Invalid VLLM_CUSTOM_ALLREDUCE_ALGO: " + std::string(env_algo) +
++            ". Valid values: 1stage, oneshot, 2stage, twoshot, hier, push");
++      }
++    }
++
++    // Push (LL16p) fused-write hierarchical kernel: same verified 2+2 island
++    // topology as hier, but payload-halving posted-write pushes with NCCL
++    // LL-style data+flag fusion (no system fences, no remote reads/atomics).
++    // N2: reads the caller's input IN PLACE (local-only read; peers never read
++    // our input) and writes output directly — no dedicated copy-in buffer, no
++    // IPC rank-data registration needed. Register-resident fast path for the
++    // DFlash2 80KB decode shape (one 16B word per thread). Handled BEFORE ptrs
++    // resolution so push ops never enter graph_unreg_buffers_.
++    if (force_push) {
++      if (world_size_ != 4 || !hier_enabled_)
++        throw std::runtime_error(
++            "push allreduce requires world_size 4 with a verified 2+2 "
++            "NVLink/PCIe topology");
++      if constexpr (sizeof(T) == 2) {
++        // 16 CTAs x 256 threads: validated CTA count (SM headroom for the
++        // concurrent DFlash2 draft); r1 fast path covers n <= ~96KB, larger
++        // payloads use the s1-staging fallback (original validated algorithm).
++        cross_device_reduce_push<T><<<16, 256, 0, stream>>>(
++            input, sg_, self_sg_, output, rank_, size, hier_p1_, hier_p2_,
++            push_layout_);
++      } else {
++        throw std::runtime_error(
++            "push allreduce supports fp16/bf16 only (fp32 falls back to NCCL)");
++      }
++      return;
++    }
++
+     RankData* ptrs;
+     cudaStreamCaptureStatus status;
+     CUDACHECK(cudaStreamIsCapturing(stream, &status));
+@@ -269,22 +829,20 @@ class CustomAllreduce {
+     auto bytes = size * sizeof(typename packed_t<T>::P);
+     int blocks = std::min(block_limit, (size + threads - 1) / threads);
+ 
+-    // Check environment variable once
+-    const char* env_algo = std::getenv("VLLM_CUSTOM_ALLREDUCE_ALGO");
+-    bool force_1stage = false;
+-    bool force_2stage = false;
+-    if (env_algo != nullptr) {
+-      if (std::strcmp(env_algo, "1stage") == 0 ||
+-          std::strcmp(env_algo, "oneshot") == 0) {
+-        force_1stage = true;
+-      } else if (std::strcmp(env_algo, "2stage") == 0 ||
+-                 std::strcmp(env_algo, "twoshot") == 0) {
+-        force_2stage = true;
+-      } else {
++    // Hierarchical NVLink-pair -> same-socket-PCIe-pair kernel. Only for a
++    // verified 2+2 island topology at world_size 4 (the Python wrapper
++    // disables custom allreduce -> NCCL fallback in every other case).
++    if (force_hier) {
++      if (world_size_ != 4 || !hier_enabled_)
+         throw std::runtime_error(
+-            "Invalid VLLM_CUSTOM_ALLREDUCE_ALGO: " + std::string(env_algo) +
+-            ". Valid values: 1stage, oneshot, 2stage, twoshot");
+-      }
++            "hier allreduce requires world_size 4 with a verified 2+2 "
++            "NVLink/PCIe topology");
++      // 8 CTAs x 256 threads: measured best on this rig for 10-80 KB
++      // payloads (per-CTA stripes, pairwise sync only).
++      cross_device_reduce_hier<T, 4><<<8, 256, 0, stream>>>(
++          ptrs, sg_, self_sg_, output, rank_, size, hier_p1_, hier_p2_,
++          hier_tmp_stride_);
++      return;
+     }
+ 
+ #define KL(ngpus, name)                                                       \
+diff --git a/csrc/custom_collective_common.cuh b/csrc/custom_collective_common.cuh
+index 8c6a981..e724532 100644
+--- a/csrc/custom_collective_common.cuh
++++ b/csrc/custom_collective_common.cuh
+@@ -108,12 +108,15 @@ DINLINE half& assign_add(half& a, half b) {
+ }
+ DINLINE float& assign_add(float& a, float b) { return a += b; }
+ 
+-#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
++// bf16 <-> fp32 conversions are safe on SM75 (bit-manipulation, no native bf16
++// arithmetic). Only assign_add(bf16) uses __hadd (SM80+); it is never
++// instantiated because every kernel accumulates in fp32 (upcast first).
+ DINLINE float upcast_s(nv_bfloat16 val) { return __bfloat162float(val); }
+ template <>
+ DINLINE nv_bfloat16 downcast_s(float val) {
+   return __float2bfloat16(val);
+ }
++#if (__CUDA_ARCH__ >= 800 || !defined(__CUDA_ARCH__))
+ DINLINE nv_bfloat16& assign_add(nv_bfloat16& a, nv_bfloat16 b) {
+   a = __hadd(a, b);
+   return a;
+diff --git a/csrc/ops.h b/csrc/ops.h
+index ac96dda..5a86412 100644
+--- a/csrc/ops.h
++++ b/csrc/ops.h
+@@ -598,6 +598,10 @@ void mnnvl_multimem_reduce_scatter(fptr_t _fa, torch::stable::Tensor& inp,
+ void dispose(fptr_t _fa);
+ int64_t meta_size();
+ void register_buffer(fptr_t _fa, const std::vector<int64_t>& fake_ipc_ptrs);
++void set_hier_topology(fptr_t _fa, int64_t p1, int64_t p2,
++                       int64_t tmp_stride_bytes);
++
++std::vector<int64_t> push_status(fptr_t _fa);
+ std::tuple<std::vector<int64_t>, std::vector<int64_t>>
+ get_graph_buffer_ipc_meta(fptr_t _fa);
+ void register_graph_buffers(fptr_t _fa,
+diff --git a/csrc/torch_bindings.cpp b/csrc/torch_bindings.cpp
+index ed5723e..6b35667 100644
+--- a/csrc/torch_bindings.cpp
++++ b/csrc/torch_bindings.cpp
+@@ -1182,6 +1182,9 @@ STABLE_TORCH_LIBRARY_FRAGMENT(_C_custom_ar, custom_ar) {
+   custom_ar.def("dispose(int fa) -> ()");
+   custom_ar.def("meta_size() -> int");
+   custom_ar.def("register_buffer(int fa, int[] ipc_tensors) -> ()");
++  custom_ar.def(
++      "set_hier_topology(int fa, int p1, int p2, int tmp_stride_bytes) -> ()");
++  custom_ar.def("push_status(int fa) -> int[]");
+   custom_ar.def("get_graph_buffer_ipc_meta(int fa) -> (int[], int[])");
+   custom_ar.def(
+       "register_graph_buffers(int fa, int[][] handles, int[][] offsets) -> ()");
+@@ -1203,6 +1206,8 @@ STABLE_TORCH_LIBRARY_IMPL(_C_custom_ar, CompositeExplicitAutograd, custom_ar) {
+   custom_ar.impl("dispose", TORCH_BOX(&dispose));
+   custom_ar.impl("meta_size", TORCH_BOX(&meta_size));
+   custom_ar.impl("register_buffer", TORCH_BOX(&register_buffer));
++  custom_ar.impl("set_hier_topology", TORCH_BOX(&set_hier_topology));
++  custom_ar.impl("push_status", TORCH_BOX(&push_status));
+   custom_ar.impl("get_graph_buffer_ipc_meta",
+                  TORCH_BOX(&get_graph_buffer_ipc_meta));
+   custom_ar.impl("register_graph_buffers", TORCH_BOX(&register_graph_buffers));
+diff --git a/vllm/_custom_ops.py b/vllm/_custom_ops.py
+--- a/vllm/_custom_ops.py
++++ b/vllm/_custom_ops.py
+@@ -3390,6 +3390,14 @@
+     return torch.ops._C_custom_ar.register_buffer(fa, ipc_tensors)
+ 
+ 
++def set_hier_topology(fa: int, p1: int, p2: int, tmp_stride_bytes: int) -> None:
++    torch.ops._C_custom_ar.set_hier_topology(fa, p1, p2, tmp_stride_bytes)
++
++
++def push_status(fa: int) -> list[int]:
++    return torch.ops._C_custom_ar.push_status(fa)
++
++
+ def get_graph_buffer_ipc_meta(fa: int) -> tuple[list[int], list[int]]:
+     return torch.ops._C_custom_ar.get_graph_buffer_ipc_meta(fa)
+ 
+diff --git a/vllm/distributed/device_communicators/cuda_communicator.py b/vllm/distributed/device_communicators/cuda_communicator.py
+--- a/vllm/distributed/device_communicators/cuda_communicator.py
++++ b/vllm/distributed/device_communicators/cuda_communicator.py
+@@ -1,6 +1,8 @@
+ # SPDX-License-Identifier: Apache-2.0
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
++
++import os
+ 
+ import torch
+ from torch.distributed import ProcessGroup
+@@ -172,6 +174,27 @@
+                 register_graph_buffers=register,
+             )
+ 
++        # Independent second communicator for the draft/speculator context
++        # (hier/push only): separate Signal gen counters, parity slots,
++        # dedicated buffers. Async target+draft interleaving on ONE shared
++        # communicator desyncs the lockstep generation protocol across ranks.
++        self.ca_comm_aux: CustomAllreduce | None = None
++        if (
++            self.ca_comm is not None
++            and not self.ca_comm.disabled
++            and getattr(self.ca_comm, "hier_partners", None)
++        ):
++            self.ca_comm_aux = CustomAllreduce(
++                group=self.cpu_group,
++                device=self.device,
++                symm_mem_enabled=(
++                    self.symm_mem_comm is not None and not self.symm_mem_comm.disabled
++                ),
++                register_graph_buffers=register,
++            )
++            if self.ca_comm_aux.disabled:
++                self.ca_comm_aux = None
++
+         # AITER custom all-gather/reduce-scatter DP-attention dispatch/combine.
+         # AITER requires a torch.distributed-registered group and exchanges IPC
+         # handles via the default store; stateless groups satisfy neither.
+@@ -443,12 +466,63 @@
+             assert out is not None
+             return out
+         ca_comm = self.ca_comm
++        # Hier context routing: target (default) vs draft/speculator contexts
++        # use SEPARATE communicators. VLLM_HIER_SCOPE selects the staged
++        # ladder configuration:
++        #   both (default): target=hier base, draft=hier aux
++        #   target: target=hier, draft=NCCL;  draft: target=NCCL, draft=hier
++        #   shared: legacy single shared communicator (A/B diagnosis only)
++        if ca_comm is not None and getattr(ca_comm, "hier_partners", None):
++            from vllm.distributed.device_communicators import (
++                custom_all_reduce as _car_mod,
++            )
++
++            ctx = _car_mod.active_comm_context()
++            scope = os.environ.get("VLLM_HIER_SCOPE", "both")
++            if ctx == "draft" and scope in ("both", "draft"):
++                ca_comm = (
++                    self.ca_comm_aux if self.ca_comm_aux is not None else ca_comm
++                )
++            elif ctx == "draft" and scope == "target":
++                ca_comm = None  # draft falls through to NCCL
++            elif ctx != "draft" and scope == "draft":
++                ca_comm = None  # target falls through to NCCL
+         if (
+             ca_comm is not None
+             and not ca_comm.disabled
+             and ca_comm.should_custom_ar(input_)
+         ):
+-            out = ca_comm.custom_all_reduce(input_)
++            if (
++                getattr(ca_comm, "hier_partners", None)
++                and not torch.cuda.is_current_stream_capturing()
++                and os.environ.get("VLLM_HIER_COMM_STREAM", "1") != "0"
++            ):
++                # Selective stream ordering: dedicated per-context comm
++                # stream with producer->comm and comm->consumer events, so
++                # eager ops and graph replays within one context execute in
++                # issue order (identical across ranks) without global
++                # CUDA_LAUNCH_BLOCKING. Graph-captured ops run inline on the
++                # capturing stream (their internal order is baked).
++                if ca_comm._hier_comm_stream is None:
++                    ca_comm._hier_comm_stream = torch.cuda.Stream(device=self.device)
++                    ca_comm._hier_ev_prod = torch.cuda.Event()
++                    ca_comm._hier_ev_cons = torch.cuda.Event()
++                cs = ca_comm._hier_comm_stream
++                curr = torch.cuda.current_stream()
++                ca_comm._hier_ev_prod.record(curr)
++                cs.wait_event(ca_comm._hier_ev_prod)
++                with torch.cuda.stream(cs):
++                    out = ca_comm.custom_all_reduce(input_)
++                ca_comm._hier_ev_cons.record(cs)
++                curr.wait_event(ca_comm._hier_ev_cons)
++                # Push reads input_ IN PLACE on cs: pin its allocator block to
++                # the comm stream's progress so it cannot be recycled for a new
++                # producer while the kernel may still be reading it (defensive
++                # lifetime guard complementing the ev_cons consumer wait).
++                input_.record_stream(cs)
++                out.record_stream(curr)
++            else:
++                out = ca_comm.custom_all_reduce(input_)
+             assert out is not None
+             return out
+         if (
+@@ -876,6 +950,8 @@
+             self.pynccl_comm = None
+         if self.ca_comm is not None:
+             self.ca_comm = None
++        if self.ca_comm_aux is not None:
++            self.ca_comm_aux = None
+         if self.aiter_ar_comm is not None:
+             self.aiter_ar_comm.close()
+             self.aiter_ar_comm = None
+diff --git a/vllm/distributed/device_communicators/custom_all_reduce.py b/vllm/distributed/device_communicators/custom_all_reduce.py
+--- a/vllm/distributed/device_communicators/custom_all_reduce.py
++++ b/vllm/distributed/device_communicators/custom_all_reduce.py
+@@ -3,6 +3,9 @@
+ 
+ from contextlib import contextmanager
+ from typing import Literal, cast
++
++import os
++import threading
+ 
+ import torch
+ import torch.distributed as dist
+@@ -112,6 +115,111 @@
+ 
+ 
+ from vllm.distributed.utils import is_weak_contiguous  # noqa: E402
++
++
++_comm_ctx = threading.local()
++
++
++@contextmanager
++def use_comm_context(name: str | None):
++    """Route this thread's custom-allreduce ops to a named context's
++    communicator (e.g. "draft" for speculator draft models). Default/target
++    ops use the base communicator. Separate contexts own SEPARATE Signal
++    generation counters, parity slots and dedicated buffers, so async
++    target/draft interleaving cannot desync the lockstep generation protocol
++    (a single shared counter assigns generations in GPU EXECUTION order,
++    which diverges across ranks when two streams overlap)."""
++    prev = getattr(_comm_ctx, "name", None)
++    _comm_ctx.name = name
++    try:
++        yield
++    finally:
++        _comm_ctx.name = prev
++
++
++def active_comm_context() -> str | None:
++    return getattr(_comm_ctx, "name", None)
++
++
++def _hier_requested() -> bool:
++    algo = os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "")
++    return (
++        algo in ("hier", "push")
++        or os.environ.get("VLLM_HIER_ALL_REDUCE", "") == "1"
++    )
++
++
++def _compute_hier_partners(
++    physical_device_ids: list[int], rank: int
++) -> tuple[int, int] | None:
++    """Verify a 2+2 island topology via NVML and return (p1, p2) for `rank`.
++
++    p1 = the NVLink partner (stage-1 reduce), p2 = the same-socket PCIe
++    partner (stage-2 reduce). The remaining diagonal peer must be
++    cross-socket SYSTEM level (never used by the kernel). Returns None if
++    the topology is not exactly two NVLink pairs bridged by same-socket
++    PCIe, in which case the caller falls back to NCCL.
++    """
++    try:
++        from vllm.utils.import_utils import import_pynvml
++
++        pynvml = import_pynvml()
++        pynvml.nvmlInit()
++        try:
++            handles = [
++                pynvml.nvmlDeviceGetHandleByIndex(i) for i in physical_device_ids
++            ]
++
++            def nvlink_ok(a: int, b: int) -> bool:
++                try:
++                    return (
++                        pynvml.nvmlDeviceGetP2PStatus(
++                            handles[a],
++                            handles[b],
++                            pynvml.NVML_P2P_CAPS_INDEX_NVLINK,
++                        )
++                        == pynvml.NVML_P2P_STATUS_OK
++                    )
++                except pynvml.NVMLError:
++                    return False
++
++            def ancestor(a: int, b: int) -> int:
++                return pynvml.nvmlDeviceGetTopologyCommonAncestor(
++                    handles[a], handles[b]
++                )
++
++            p1 = p2 = diag = -1
++            for j in range(4):
++                if j == rank:
++                    continue
++                if nvlink_ok(rank, j):
++                    if p1 != -1:
++                        return None  # more than one NVLink peer: not 2+2
++                    p1 = j
++                elif ancestor(rank, j) <= pynvml.NVML_TOPOLOGY_HOSTBRIDGE:
++                    if p2 != -1:
++                        return None
++                    p2 = j
++                elif ancestor(rank, j) >= pynvml.NVML_TOPOLOGY_SYSTEM:
++                    if diag != -1:
++                        return None
++                    diag = j
++                else:
++                    return None  # NODE-level or unknown: refuse
++            if p1 == -1 or p2 == -1 or diag == -1:
++                return None
++            # The other island {p2, diag} must itself be an NVLink pair, and
++            # the cross edge p1<->diag must be same-socket PCIe (never SYS).
++            if not nvlink_ok(p2, diag):
++                return None
++            if ancestor(p1, diag) > pynvml.NVML_TOPOLOGY_HOSTBRIDGE:
++                return None
++            return (p1, p2)
++        finally:
++            pynvml.nvmlShutdown()
++    except Exception:
++        logger.exception("Hierarchical allreduce topology probe failed")
++        return None
+ 
+ 
+ class CustomAllreduce:
+@@ -161,6 +269,12 @@
+         """
+         self._IS_CAPTURING = False
+         self._capture_registered = register_graph_buffers
++        self._push_algo = (
++            os.environ.get("VLLM_CUSTOM_ALLREDUCE_ALGO", "") == "push"
++        )
++        self._hier_comm_stream = None
++        self._hier_ev_prod = None
++        self._hier_ev_cons = None
+         self._ptr = 0
+         self.disabled = True
+         self.mnnvl_buffer = None
+@@ -265,11 +379,42 @@
+             physical_device_ids = [t.item() for t in gather_list]
+             assert current_platform.is_cuda_alike()
+             fully_connected = current_platform.is_fully_connected(physical_device_ids)
+-        if same_node and world_size > 2 and not fully_connected:
++        # Hierarchical (2+2 island) gating. On a world-size-4 same-node group
++        # without a full NVLink mesh, the full-mesh one-stage kernel reads
++        # cross-socket SYS diagonals, which is unsafe on this class of board
++        # (Xid 175 / silent corruption). Only the topology-verified
++        # hierarchical kernel is allowed there; everything else falls back
++        # to NCCL.
++        self.hier_partners: tuple[int, int] | None = None
++        if same_node and world_size == 4 and not fully_connected:
++            if _hier_requested():
++                partners = _compute_hier_partners(physical_device_ids, rank)
++                if partners is None:
++                    logger.warning(
++                        "Hierarchical allreduce requested but the 2+2 "
++                        "NVLink/PCIe island topology could not be verified; "
++                        "falling back to NCCL."
++                    )
++                    return
++                self.hier_partners = partners
++            else:
++                logger.warning(
++                    "Custom allreduce is disabled because it's not supported on"
++                    " more than two PCIe-only GPUs. To silence this warning, "
++                    "specify disable_custom_all_reduce=True explicitly."
++                )
++                return
++        elif same_node and world_size > 2 and not fully_connected:
+             logger.warning(
+                 "Custom allreduce is disabled because it's not supported on"
+                 " more than two PCIe-only GPUs. To silence this warning, "
+                 "specify disable_custom_all_reduce=True explicitly."
++            )
++            return
++        elif _hier_requested() and (world_size != 4 or not same_node):
++            logger.warning(
++                "Hierarchical allreduce requires single-node world_size 4; "
++                "falling back to NCCL."
+             )
+             return
+         # test P2P capability, this checks software/cudaruntime support
+@@ -293,8 +438,12 @@
+         # Metadata composes of two parts: metadata for synchronization and a
+         # temporary buffer for storing intermediate allreduce results.
+         if same_node:
++            # The hierarchical kernel buffers its stage-1 partials in
++            # kHierSlots=8 generation-parity slots, so it needs 8x max_size
++            # of tmp scratch (deep enough for overlapping async launches).
++            meta_tmp_size = 8 * max_size if self.hier_partners else max_size
+             self.meta_ptrs = self.create_shared_buffer(
+-                ops.meta_size() + max_size, group=group, uncached=True
++                ops.meta_size() + meta_tmp_size, group=group, uncached=True
+             )
+         else:
+             meta_ptr, _ = ops.allocate_shared_buffer_and_handle(ops.meta_size())
+@@ -335,7 +484,32 @@
+         self._ptr = ops.init_custom_ar(
+             self.meta_ptrs, self.rank_data, rank, self.fully_connected
+         )
++        if self.hier_partners:
++            p1, p2 = self.hier_partners
++            # tmp stride = max_size bytes per parity slot (the meta buffer
++            # was allocated with 8x max_size of scratch above, kHierSlots).
++            # Set topology BEFORE register_buffer: the C++ side captures the
++            # first registered buffer as the dedicated permanent hier input
++            # buffer (used by eager AND graph-captured ops).
++            ops.set_hier_topology(self._ptr, p1, p2, max_size)
+         ops.register_buffer(self._ptr, self.buffer_ptrs)
++        if self.hier_partners:
++            if self._push_algo:
++                logger.info(
++                    "Push (LL16p) custom allreduce enabled (rank %d: NVLink "
++                    "peer %d, same-socket PCIe peer %d)",
++                    rank,
++                    p1,
++                    p2,
++                )
++            else:
++                logger.info(
++                    "Hierarchical custom allreduce enabled (rank %d: NVLink "
++                    "peer %d, same-socket PCIe peer %d)",
++                    rank,
++                    p1,
++                    p2,
++                )
+         self._init_mnnvl_buffer(
+             max(
+                 max_mnnvl_all_gather_size * world_size,
+@@ -502,8 +676,19 @@
+             return False
+         if inp.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+             return False
+-        # The CUDA custom kernel is compiled without BF16 support on SM75.
+-        if inp.dtype == torch.bfloat16 and current_platform.is_device_capability(75):
++        # Push (LL16p) kernel is 16-bit only and needs n % 4 == 0 (u32 pairs
++        # per half). fp32 / unaligned shapes fall back to NCCL.
++        if self._push_algo:
++            if inp.dtype == torch.float32 or inp.numel() % 4 != 0:
++                return False
++        # The stock CUDA custom kernel is compiled without BF16 support on
++        # SM75. The hier/push rebuild accumulates bf16 in fp32 (bit-safe
++        # conversions), so bf16 is admitted only on the verified topology.
++        if (
++            inp.dtype == torch.bfloat16
++            and current_platform.is_device_capability(75)
++            and not self.hier_partners
++        ):
+             return False
+         inp_size = inp.numel() * inp.element_size()
+         # custom allreduce requires input byte size to be multiples of 16
+@@ -513,7 +698,7 @@
+             return False
+         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
+         # little performance improvement over NCCL.
+-        if self.world_size == 2 or self.fully_connected:
++        if self.world_size == 2 or self.fully_connected or self.hier_partners:
+             return self.batch_invariant or inp_size < self.max_size
+         return False
+ 
+diff --git a/vllm/distributed/parallel_state.py b/vllm/distributed/parallel_state.py
+--- a/vllm/distributed/parallel_state.py
++++ b/vllm/distributed/parallel_state.py
+@@ -686,6 +686,7 @@
+         # only cuda/rocm uses this function,
+         # so we don't abstract it into the base class
+         maybe_ca_context = nullcontext()
++        maybe_ca_aux_context = nullcontext()
+         maybe_fi_pcie_ipc_context: AbstractContextManager[Any] = nullcontext()
+         maybe_aiter_ar_context = nullcontext()
+         from vllm.distributed.device_communicators.cuda_communicator import (
+@@ -703,6 +704,9 @@
+             ca_comm = self.device_communicator.ca_comm
+             if ca_comm is not None:
+                 maybe_ca_context = ca_comm.capture()  # type: ignore
++            ca_comm_aux = getattr(self.device_communicator, "ca_comm_aux", None)
++            if ca_comm_aux is not None:
++                maybe_ca_aux_context = ca_comm_aux.capture()
+             if isinstance(self.device_communicator, CudaCommunicator):
+                 fi_pcie_ipc_ar_comm = self.device_communicator.fi_pcie_ipc_ar_comm
+                 if fi_pcie_ipc_ar_comm is not None:
+@@ -722,6 +726,7 @@
+         with (
+             torch.cuda.stream(stream),
+             maybe_ca_context,
++            maybe_ca_aux_context,
+             maybe_fi_pcie_ipc_context,
+             maybe_aiter_ar_context,
+         ):
+diff --git a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+--- a/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/dflash/speculator.py
+@@ -8,6 +8,9 @@
+ 
+ from vllm.config import VllmConfig, get_layers_from_vllm_config, replace
+ from vllm.config.compilation import CUDAGraphMode
++from vllm.distributed.device_communicators.custom_all_reduce import (
++    use_comm_context,
++)
+ from vllm.forward_context import BatchDescriptor, set_forward_context
+ from vllm.logger import init_logger
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+@@ -350,7 +353,7 @@
+             slot_mapping=slot_mappings,
+             batch_descriptor=batch_descriptor,
+             is_padding=self.input_buffers.is_padding[:num_tokens],
+-        ):
++        ), use_comm_context("draft"):
+             last_hidden_states = self.model(
+                 input_ids=self.input_buffers.input_ids[:num_tokens],
+                 positions=self.input_buffers.positions[:num_tokens],

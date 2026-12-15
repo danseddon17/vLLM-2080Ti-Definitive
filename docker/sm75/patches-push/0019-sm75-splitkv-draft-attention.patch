@@ -1,0 +1,90 @@
+# 0019-sm75-splitkv-draft-attention.patch — N8 split-KV 3D draft attention knob
+#
+# Port of the validated N8 split-KV lever (vLLM-2080Ti-Definitive 0.2.x,
+# commits 93c9013e37..eb6a57dd53, VLLM_TRITON_FORCE_3D) onto upstream vLLM
+# v0.34.0 as shipped by the v0.3.5-post7 fork, on top of fork patch 0013
+# (triton-swa-3d-split-active-window) and our 0018 (push all-reduce).
+#
+# WHAT: env-gated (default OFF) allowance of the unified-attention split-KV
+# 3D path (segm partials + reduce_segments) for short causal spec-decode
+# query blocks up to q=16, plus a VLLM_TRITON_UNIFIED_WARPS override for the
+# short-query launch (bitwise-safe 2D fallback lever on 0.2.x).
+#
+# v0.34 NOTE: upstream already admits q <= MAX_3D_QUERY_LEN=8 for causal
+# spec blocks and sizes the split-K scratch for 1+num_spec_tokens queries,
+# so at the validated DFlash2 n=7 (q=8) this knob is a NO-OP by default —
+# the 0.2.x lever (blanket q>1 exclusion) was upstreamed in refined form.
+# The knob extends the allowance to q 9..16 (n=8..15) and keeps the 0.2.x
+# safety guards (causal, no per-seq causal tensor, no mm-prefix, scratch
+# rows >= query tokens, q-blocks <= seq_threshold_3D, not batch-invariant).
+#
+# 0013 RECONCILIATION: no overlap. 0013 modifies the 3D kernel's tile-loop
+# bounds (SPLIT_ACTIVE_WINDOW when SLIDING_WINDOW>0) and reduce_segments
+# (ACTIVE_WINDOW_SIZE); this patch only flips the host-side use_3d dispatch
+# decision and adds a launch-warp knob. When both are active (SWA draft,
+# seq_len > window), 0013's active-window split governs the 3D segments.
+#
+# APPLY: to the fork image's INSTALLED site-packages AFTER all fork
+# patches/overlays + 0018 (patch --directory=$site --strip=1 --fuzz=0).
+# Python/Triton only — no _C rebuild. Attribution: Nous Research / Dan
+# Seddon gpu-validation-202612 N8 (0.2.x), retargeted for the 0.3.x port.
+--- a/vllm/v1/attention/ops/triton_unified_attention.py
++++ b/vllm/v1/attention/ops/triton_unified_attention.py
+@@ -7,6 +7,7 @@
+ #  - Chih-Chieh Yang <chih.chieh.yang@ibm.com>
+ #  - Thomas Parnell <tpa@zurich.ibm.com>
+ 
++import os
+ from typing import Any
+ 
+ import torch
+@@ -1257,6 +1258,34 @@
+         logger.debug_once("Split-K scratch rows < query tokens; using 2D.")
+         use_3d = False
+ 
++    # N8: allow the split-KV 3D path for spec-decode query blocks (q>1).
++    # Env-gated (VLLM_TRITON_FORCE_3D=1); restricted to short causal query
++    # blocks that fit the persistent segment buffers, so draft prefill and
++    # the target path keep their existing behavior. v0.34 already admits
++    # q <= MAX_3D_QUERY_LEN (8) for causal spec blocks; this extends the
++    # allowance to q <= 16 for larger spec blocks (n>7). Complementary to
++    # fork 0013 (SWA active-window split inside the 3D kernel + reduce):
++    # this hunk only flips the 2D/3D dispatch decision, 0013 owns the
++    # segment tile bounds once 3D is selected.
++    if (
++        not use_3d
++        and os.getenv("VLLM_TRITON_FORCE_3D", "0") == "1"
++        and seq_threshold_3D is not None
++        and num_par_softmax_segments is not None
++        and softmax_segm_output is not None
++        and softmax_segm_max is not None
++        and softmax_segm_expsum is not None
++        and 1 < max_seqlen_q <= 16
++        and use_causal
++        and not use_per_seq_causal
++        and not use_mm_prefix
++        and not tuned_large_head
++        and q.shape[0] <= softmax_segm_output.shape[0]
++        and num_seqs * triton.cdiv(max_seqlen_q, BLOCK_Q) <= seq_threshold_3D
++        and not is_batch_invariant
++    ):
++        use_3d = True
++
+     # RDNA launch tuning, after vLLM's 2D/3D choice (it keeps vLLM's split-KV
+     # threshold). Only launch parameters change; sliding window, sinks, softcap and
+     # ALiBi are applied per element inside each tile. Batch-invariant mode keeps the
+@@ -1408,6 +1437,14 @@
+     if launch_num_stages is not None:
+         launch_kwargs["num_stages"] = launch_num_stages
+ 
++    # N8: warp-count override for short-query (spec-decode block) attention.
++    # Offline-verified bitwise-identical at num_warps=8 on the DFlash2 draft
++    # shape (0.2.x 2D path); restricted to max_seqlen_q<=16 so prefill keeps
++    # tuned defaults.
++    _n8_warps = os.getenv("VLLM_TRITON_UNIFIED_WARPS", "")
++    if _n8_warps and max_seqlen_q <= 16 and launch_num_warps is None:
++        launch_kwargs["num_warps"] = int(_n8_warps)
++
+     kernel_unified_attention[grid](
+         output_ptr=out,
+         segm_output_ptr=segm_output_ptr,
