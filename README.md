@@ -48,7 +48,7 @@ The hierarchical collective uses NVLink reduce-scatter, posted PCIe write-push o
 | Tensor parallelism | TP4 |
 | Runtime base | Definitive v0.3.5-post7 / vLLM v0.34.0 |
 
-Other SM75 GPUs, such as TITAN RTX, Tesla T10 and Quadro RTX 6000/8000, may benefit where a compatible topology exists. The new push collective has been validated on the four-card RTX 2080 Ti system above; other configurations require independent testing.
+Other SM75 GPUs that have NVLink — such as TITAN RTX and Quadro RTX 6000/8000 — may be able to use the push collective where a compatible four-card 2+2 NVLink/PCIe topology exists; this has not been validated and requires independent testing. The Tesla T10 has no NVLink and therefore cannot use the push collective, which requires NVLink pairs; NVLink-less SM75 cards may still benefit from the fork's other SM75 optimisations on PCIe-only systems. The push collective has been validated only on the four-card RTX 2080 Ti system above.
 
 ## Build and launch
 
