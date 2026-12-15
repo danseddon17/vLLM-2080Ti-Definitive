@@ -25,8 +25,16 @@ NVLink reduce-scatter → posted PCIe write-push of each reduced half into the p
 local inbox → local poll/reduce → NVLink all-gather. **Zero system fences, zero
 remote reads/atomics**; cross-socket SYS diagonals (0↔2, 1↔3) are never touched.
 fp16/bf16 (bf16 accumulated in fp32), CUDA-graph-replay-safe (device-side generation
-counters, parity slots), bounded-escape fault detection (`push_status` op). Selected
-with `VLLM_CUSTOM_ALLREDUCE_ALGO=push` (`hier` = reference two-stage kernel).
+counters, parity slots), bounded-escape fault detection (`push_status` op).
+Selected with `VLLM_CUSTOM_ALLREDUCE_ALGO=push` (`hier` = reference two-stage kernel).
+
+**Opt-in by design (default preserves upstream behavior):** push is OFF unless
+explicitly requested. With `VLLM_CUSTOM_ALLREDUCE_ALGO` unset, `force_push` is false
+and the kernel falls through to upstream vLLM's standard all-reduce dispatch — nothing
+changes for users who don't opt in. Valid values: `1stage`/`oneshot`, `2stage`/`twoshot`,
+`hier`, `push` (an invalid value raises a clear error). Enabling `push` additionally
+requires world_size 4 with a verified 2+2 NVLink/PCIe topology (otherwise a clear
+runtime error) and fp16/bf16 (fp32 falls back to NCCL). It is not a forced replacement.
 
 **Why it wins:** PCIe reads are non-posted round-trips; posted write-push + local
 polling avoids them, and eliminating `__threadfence_system()` (4–8 µs each on TU102)

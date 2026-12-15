@@ -14,3 +14,10 @@ already carries patches 0001-0017 + inkling/humming/gguf/flash-next/qwen4 overla
 See ../../PORT.md (Build + Validation) and ../../docs/turing-unlock-sm75.md.
 Required runtime env: VLLM_CUSTOM_ALLREDUCE_ALGO=push CUSTOM_ALL_REDUCE_MODE=auto
 VLLM_ALLREDUCE_USE_FLASHINFER_PCIE_IPC=0 GPU_UTIL=0.94.
+
+## Opt-in (default preserves upstream behavior)
+Push is OFF unless VLLM_CUSTOM_ALLREDUCE_ALGO=push is set. With the var unset the
+kernel falls through to upstream vLLM standard all-reduce (force_push=false). Valid
+values: 1stage/oneshot, 2stage/twoshot, hier, push (invalid -> clear error). push
+requires world_size 4 + verified 2+2 NVLink/PCIe topology (else clear runtime error)
+and fp16/bf16 (fp32 -> NCCL). Not a forced replacement; safe for others to adopt selectively.
