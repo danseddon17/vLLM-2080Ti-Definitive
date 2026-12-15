@@ -2,8 +2,10 @@
 
 This is a fork of **[weicj/vLLM-2080Ti-Definitive](https://github.com/weicj/vLLM-2080Ti-Definitive)**
 (v0.3.5-post7, branch `0.3.x`, upstream vLLM **v0.34.0**) carrying our validated
-**push (LL16p) topology-aware custom all-reduce** for 4× SM75 (RTX 2080 Ti 22 GB /
-T10 / T40 / T4 / TITAN RTX / Quadro RTX) on dual-socket PCIe+NVLink boards.
+**push (LL16p) topology-aware custom all-reduce** for 4× NVLink-capable SM75 GPUs on
+dual-socket PCIe+NVLink boards (validated on RTX 2080 Ti 22 GB; TITAN RTX and Quadro RTX
+6000/8000 also have NVLink). The push collective requires NVLink pairs, so NVLink-less SM75
+cards such as Tesla T10 and T4 cannot use it.
 
 ## Attribution (required)
 
